@@ -6,6 +6,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
+import java.net.URI
 import java.net.URLEncoder
 
 class KinogoProvider : MainAPI() {
@@ -26,6 +27,28 @@ class KinogoProvider : MainAPI() {
     private val ua =
         "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
 
+    /** Collaps-Balancer. Einer davon ist fast immer aus DE erreichbar. */
+    private val embedMirrors = listOf(
+        "ortified.ws", "datavex.ws", "corevia.ws", "embess.ws", "nextembed.ws",
+        "embr.ws", "topdbltj.ws", "delivembd.ws", "hostemb.ws", "loadbox.ws",
+        "getcodes.ws", "strvid.ws", "framprox.ws", "embprox.ws", "bedemp2.ws"
+    )
+
+    /** Alternative Balancer-Subdomains für den Alloha-Player. */
+    private val straversHosts = listOf(
+        "miyagi-as.stravers.live", "miyagi.stravers.live", "as.stravers.live",
+        "vid.stravers.live", "strm.stravers.live"
+    )
+
+    /** Nur für den HTML-Abruf des Embeds – die CDN-Streams laufen direkt. */
+    private val proxies = listOf(
+        "",
+        "https://api.codetabs.com/v1/proxy?quest=",
+        "https://corsproxy.io/?url=",
+        "https://api.allorigins.win/raw?url=",
+        "https://cors.eu.org/"
+    )
+
     private fun siteHeaders() = mapOf(
         "User-Agent" to ua,
         "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -35,7 +58,8 @@ class KinogoProvider : MainAPI() {
     private fun embedHeaders(referer: String) = mapOf(
         "User-Agent" to ua,
         "Referer" to referer,
-        "Origin" to mainUrl
+        "Origin" to mainUrl,
+        "Accept-Language" to "ru-RU,ru;q=0.9,en;q=0.8"
     )
 
     // ---------------------------------------------------------------- Helpers
@@ -81,6 +105,24 @@ class KinogoProvider : MainAPI() {
         val first = set.split(",").firstOrNull()?.trim()?.substringBefore(" ")?.trim()
         if (!first.isNullOrBlank()) return absolutize(first, base)
         return null
+    }
+
+    private fun viaProxy(proxy: String, url: String): String = when {
+        proxy.isEmpty() -> url
+        proxy.endsWith("?url=") -> proxy + URLEncoder.encode(url, "UTF-8")
+        proxy.endsWith("?quest=") -> proxy + URLEncoder.encode(url, "UTF-8")
+        else -> proxy + url
+    }
+
+    private fun withEpisode(url: String, season: Int, episode: Int): String {
+        var out = url
+        if (season > 0 && !out.contains("season=")) {
+            out += (if (out.contains('?')) "&" else "?") + "season=$season"
+        }
+        if (episode > 0 && !out.contains("episode=")) {
+            out += "&episode=$episode"
+        }
+        return out
     }
 
     // ------------------------------------------------------- Startseite/Suche
@@ -163,7 +205,6 @@ class KinogoProvider : MainAPI() {
 
     // ------------------------------------------------------------- Player-IDs
 
-    /** Findet den Collaps-Embed (api.embf.net / api.ortified.ws / ... /embed/movie/<id>). */
     private fun findEmbed(doc: Document): String? {
         val values = mutableListOf<String>()
         for (el in doc.select("iframe[data-src], iframe[src], link[itemprop=embedUrl], [data-src]")) {
@@ -181,7 +222,6 @@ class KinogoProvider : MainAPI() {
         return null
     }
 
-    /** Findet token_movie + token des Alloha-Players (thermal.stravers.live o. ä.). */
     private fun findAlloha(doc: Document): Pair<String, String>? {
         val values = mutableListOf<String>()
         for (el in doc.select("iframe[data-src], iframe[src], [data-src]")) {
@@ -200,7 +240,7 @@ class KinogoProvider : MainAPI() {
     private suspend fun allohaData(tokenMovie: String, token: String, referer: String): JSONObject? {
         val url = "$allohaApi?token_movie=$tokenMovie&token=$token"
         val body = runCatching {
-            app.get(url, referer = referer, headers = embedHeaders(referer)).text
+            app.get(url, referer = referer, headers = embedHeaders(referer), timeout = 20).text
         }.getOrNull() ?: return null
         val root = runCatching { JSONObject(body) }.getOrNull() ?: return null
         if (!root.optString("status").equals("success", true)) return null
@@ -316,7 +356,6 @@ class KinogoProvider : MainAPI() {
 
         val episodes = mutableListOf<Episode>()
 
-        // 1. Alloha-API: vollständige, verlässliche Staffel-/Folgen-Struktur
         if (alloha != null) {
             val info = allohaData(alloha.first, alloha.second, url)
             val seasons = info?.optJSONObject("seasons")
@@ -340,10 +379,9 @@ class KinogoProvider : MainAPI() {
             }
         }
 
-        // 2. Collaps-Player als Folgenquelle, falls Alloha nichts liefert
         if (episodes.isEmpty() && embed != null) {
             val html = runCatching {
-                app.get(embed, referer = url, headers = embedHeaders(url)).text
+                app.get(embed, referer = url, headers = embedHeaders(url), timeout = 20).text
             }.getOrNull()
             val tree = html?.let { parseSeasonTree(it) }
             if (tree != null) {
@@ -366,7 +404,6 @@ class KinogoProvider : MainAPI() {
             }
         }
 
-        // 3. Sendetermin-Tabelle der Seite als letzter Ausweg
         if (episodes.isEmpty()) {
             for ((sNum, eNum) in parseSchedule(doc)) {
                 val ep = newEpisode(joinData(url, sNum, eNum, alloha, embed))
@@ -456,9 +493,15 @@ class KinogoProvider : MainAPI() {
             found = tryPageScan(pageUrl, season, episode, subtitleCallback, callback)
         }
 
+        println("Kinogo: loadLinks season=$season episode=$episode -> $found")
         return found
     }
 
+    /**
+     * Probiert den Collaps-Embed über alle Balancer-Domains und Notfall-Proxies.
+     * Der Geo-Block betrifft nur diese HTML-Seite; die m3u8-URLs der CDNs
+     * funktionieren anschließend direkt.
+     */
     private suspend fun tryEmbed(
         embedUrl: String,
         pageUrl: String,
@@ -466,19 +509,39 @@ class KinogoProvider : MainAPI() {
         episode: Int,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        var url = embedUrl
-        if (season > 0 && !url.contains("season=")) {
-            url += (if (url.contains('?')) "&" else "?") + "season=$season"
-        }
-        if (episode > 0 && !url.contains("episode=")) {
-            url += "&episode=$episode"
+        val host = runCatching { URI(embedUrl).host.orEmpty() }.getOrDefault("")
+        val targets = mutableListOf(embedUrl)
+        if (host.isNotEmpty()) {
+            for (mirror in embedMirrors) {
+                if (host == "api.$mirror" || host.endsWith(".$mirror")) continue
+                val swapped = embedUrl.replaceFirst(host, "api.$mirror")
+                if (!targets.contains(swapped)) targets.add(swapped)
+            }
         }
 
-        val html = runCatching {
-            app.get(url, referer = pageUrl, headers = embedHeaders(pageUrl)).text
-        }.getOrNull() ?: return false
-        if (isGeoBlocked(html)) return false
+        for (proxy in proxies) {
+            for (target in targets) {
+                val url = withEpisode(viaProxy(proxy, target), season, episode)
+                val html = runCatching {
+                    app.get(url, referer = pageUrl, headers = embedHeaders(pageUrl), timeout = 20).text
+                }.getOrNull() ?: continue
+                if (isGeoBlocked(html)) continue
+                if (emitFromEmbedHtml(html, pageUrl, season, episode, callback)) {
+                    println("Kinogo: Embed ok via ${if (proxy.isEmpty()) "direkt" else proxy} / ${URI(target).host}")
+                    return true
+                }
+            }
+        }
+        return false
+    }
 
+    private fun emitFromEmbedHtml(
+        html: String,
+        pageUrl: String,
+        season: Int,
+        episode: Int,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
         val tree = parseSeasonTree(html)
         if (tree != null) {
             val current = currentSelection(html)
@@ -520,9 +583,7 @@ class KinogoProvider : MainAPI() {
 
         val direct = collectDirect(html)
         if (direct.isNotEmpty()) {
-            direct.forEachIndexed { i, u ->
-                emit("Kinogo", "Quelle ${i + 1}", u, pageUrl, callback)
-            }
+            direct.forEachIndexed { i, u -> emit("Kinogo", "Quelle ${i + 1}", u, pageUrl, callback) }
             return true
         }
         return false
@@ -556,13 +617,44 @@ class KinogoProvider : MainAPI() {
         } else {
             info.str("iframe")?.let { iframes.add(it) }
         }
+        if (iframes.isEmpty()) return false
+
+        // Balancer-Hosts durchprobieren, jeweils direkt und über Proxy
+        val hosts = iframes.mapNotNull { runCatching { URI(it).host }.getOrNull() }.distinct()
+        val targets = mutableListOf<String>()
+        for (frame in iframes) {
+            targets.add(frame)
+            for (h in hosts) {
+                for (alt in straversHosts) {
+                    if (h == alt) continue
+                    val swapped = frame.replaceFirst(h, alt)
+                    if (!targets.contains(swapped)) targets.add(swapped)
+                }
+            }
+        }
 
         var ok = false
-        for (iframe in iframes.distinct()) {
-            val hit = runCatching {
-                loadExtractor(iframe, pageUrl, subtitleCallback, callback)
-            }.getOrDefault(false)
-            if (hit) ok = true
+        for (proxy in proxies) {
+            for (target in targets) {
+                val url = withEpisode(viaProxy(proxy, target), season, episode)
+                val html = runCatching {
+                    app.get(url, referer = pageUrl, headers = embedHeaders(pageUrl), timeout = 20).text
+                }.getOrNull() ?: continue
+                if (isGeoBlocked(html)) continue
+                val direct = collectDirect(html)
+                if (direct.isNotEmpty()) {
+                    direct.forEachIndexed { i, u ->
+                        emit("Kinogo Alloha", "Spiegel ${i + 1}", u, pageUrl, callback)
+                    }
+                    return true
+                }
+                if (runCatching { loadExtractor(url, pageUrl, subtitleCallback, callback) }
+                        .getOrDefault(false)
+                ) {
+                    ok = true
+                    return true
+                }
+            }
         }
         return ok
     }
@@ -587,15 +679,12 @@ class KinogoProvider : MainAPI() {
             }
         }
 
-        var ok = false
         for (p in players) {
-            val hit = runCatching {
-                loadExtractor(p, pageUrl, subtitleCallback, callback)
-            }.getOrDefault(false)
-            if (hit) ok = true
-            if (ok) break
+            if (runCatching { loadExtractor(p, pageUrl, subtitleCallback, callback) }
+                    .getOrDefault(false)
+            ) return true
         }
-        return ok
+        return false
     }
 
     private suspend fun emit(
