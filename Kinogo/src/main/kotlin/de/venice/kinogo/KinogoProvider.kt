@@ -184,7 +184,7 @@ class KinogoProvider : MainAPI() {
 
     // ---------- Folgen aus Auswahlfeldern ----------
 
-    private fun selectEpisodes(doc: Document): List<Pair<String, String>> {
+    private fun selectEpisodes(doc: Document): List<String> {
         val seasons = LinkedHashSet<Int>()
         val episodes = LinkedHashMap<Int, String>()
 
@@ -221,7 +221,7 @@ class KinogoProvider : MainAPI() {
         if (episodes.isEmpty()) return emptyList()
         val seasonList = if (seasons.isEmpty()) listOf(1) else seasons.toList()
 
-        val out = mutableListOf<Pair<String, String>>()
+        val out = mutableListOf<String>()
         for (s in seasonList) {
             for ((e, value) in episodes) {
                 out.add("$s||$e||$value")
