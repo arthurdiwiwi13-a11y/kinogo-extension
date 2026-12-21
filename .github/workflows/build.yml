@@ -1,0 +1,70 @@
+name: Build plugin
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Android SDK vorbereiten
+        run: |
+          SDK=/usr/local/lib/android/sdk
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          yes 2>/dev/null | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0" > /dev/null 2>&1 || true
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build
+        run: gradle make makePluginsJson --no-daemon
+
+      - name: Collect
+        run: |
+          mkdir -p dist
+          find . -name "*.cs3" -not -path "./dist/*" -exec cp {} dist/ \;
+          cp build/plugins.json dist/plugins.json
+          ls -la dist
+
+      - name: plugins.json anpassen
+        run: |
+          python3 - <<'EOF'
+          import json, os
+          path = "dist/plugins.json"
+          data = json.load(open(path))
+          repo = os.environ["GITHUB_REPOSITORY"]
+          version = int(os.environ["GITHUB_RUN_NUMBER"])
+          for entry in data:
+              name = entry["internalName"]
+              entry["url"] = f"https://github.com/{repo}/releases/latest/download/{name}.cs3"
+              entry["version"] = version
+              entry["repositoryUrl"] = f"https://github.com/{repo}"
+          with open(path, "w") as f:
+              json.dump(data, f, indent=4)
+          print(open(path).read())
+          EOF
+
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Build ${{ github.run_number }}
+          make_latest: true
+          files: |
+            dist/*.cs3
+            dist/plugins.json
