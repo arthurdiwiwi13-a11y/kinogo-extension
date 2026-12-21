@@ -1,10 +1,7 @@
 package de.venice.kinogo
 
 import com.lagradost.cloudstream3.*
-import com.lagradost.cloudstream3.utils.ExtractorLink
-import com.lagradost.cloudstream3.utils.ExtractorLinkType
-import com.lagradost.cloudstream3.utils.getQualityFromName
-import com.lagradost.cloudstream3.utils.loadExtractor
+import com.lagradost.cloudstream3.utils.*
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URLEncoder
@@ -57,19 +54,17 @@ class KinogoProvider : MainAPI() {
             ".shortstory, .movie-item, .th-item, article, .short, .shortstory-item"
         ) ?: anchor.parent() ?: return null
 
-        val title = container.selectFirst("h2 a, .th-title, .short-title, a[title]")
-            ?.text()?.trim()
-            ?.ifBlank { anchor.attr("title").trim() }
-            ?.ifBlank { anchor.selectFirst("img")?.attr("alt")?.trim().orEmpty() }
-            ?.ifBlank { null }
-            ?: return null
+        var title = container.selectFirst("h2 a, .th-title, .short-title, a[title]")
+            ?.text()?.trim().orEmpty()
+        if (title.isBlank()) title = anchor.attr("title").trim()
+        if (title.isBlank()) title = anchor.selectFirst("img")?.attr("alt")?.trim().orEmpty()
+        if (title.isBlank()) return null
 
         val poster = container.selectFirst("img")?.let {
             it.attr("data-src").ifBlank { it.attr("src") }
         }?.let { fixUrlNull(it) }
 
-        val isSeries = url.contains("serial") || container.selectFirst(".th-series, .series")
-            ?.text()?.contains("ери") == true ||
+        val isSeries = url.contains("serial") ||
             container.text().contains("сериал", true)
 
         return if (isSeries) {
@@ -99,19 +94,28 @@ class KinogoProvider : MainAPI() {
 
     override suspend fun search(query: String): List<SearchResponse> {
         val encoded = URLEncoder.encode(query, "UTF-8")
-        val attempts = listOf(
-            app.get("$mainUrl/index.php?do=search&subaction=search&story=$encoded",
-                headers = headers()),
-            app.post("$mainUrl/index.php?do=search",
-                data = mapOf("do" to "search", "subaction" to "search", "story" to query),
-                headers = headers())
-        )
-        for (resp in attempts) {
+        val urls = listOf("$mainUrl/index.php?do=search&subaction=search&story=$encoded")
+        for (u in urls) {
             try {
-                val cards = parseCards(resp.document)
+                val cards = parseCards(app.get(u, headers = headers()).document)
                 if (cards.isNotEmpty()) return cards
             } catch (_: Exception) {
             }
+        }
+        try {
+            val cards = parseCards(
+                app.post(
+                    "$mainUrl/index.php?do=search",
+                    data = mapOf(
+                        "do" to "search",
+                        "subaction" to "search",
+                        "story" to query
+                    ),
+                    headers = headers()
+                ).document
+            )
+            if (cards.isNotEmpty()) return cards
+        } catch (_: Exception) {
         }
         return emptyList()
     }
@@ -127,7 +131,6 @@ class KinogoProvider : MainAPI() {
             .distinct()
         if (direct.isNotEmpty()) return direct
 
-        val id = Regex("""/(\d+)-""").find(baseUrl)?.groupValues?.get(1) ?: return emptyList()
         val count = document.select("#series option, .series-block option").size
         if (count <= 1) return emptyList()
         return (1..count).map { "$baseUrl?series=$it" }
@@ -140,11 +143,11 @@ class KinogoProvider : MainAPI() {
             return null
         }
 
-        val title = doc.selectFirst("h1, h1[itemprop=name], meta[property=og:title]")
+        val rawTitle = doc.selectFirst("h1, h1[itemprop=name], meta[property=og:title]")
             ?.let { if (it.tagName() == "meta") it.attr("content") else it.text() }
-            ?.substringBefore(" (")
             ?.trim()
             ?: return null
+        val title = rawTitle.substringBefore(" (").ifBlank { rawTitle }
 
         val poster = doc.selectFirst("meta[property=og:image]")?.attr("content")
             ?.let { fixUrlNull(it) }
@@ -152,7 +155,8 @@ class KinogoProvider : MainAPI() {
                 fixUrlNull(it.attr("data-src").ifBlank { it.attr("src") })
             }
 
-        val description = doc.selectFirst("div[itemprop=description], .full-text, #desc")?.text()?.trim()
+        val description = doc.selectFirst("div[itemprop=description], .full-text, #desc")
+            ?.text()?.trim()
             ?: doc.selectFirst("meta[property=og:description]")?.attr("content")?.trim()
 
         val year = Regex("""(\d{4})""")
@@ -164,42 +168,40 @@ class KinogoProvider : MainAPI() {
 
         val episodes = episodeLinks(doc, url)
 
-        return if (episodes.size > 1) {
-            newTvSeriesLoadResponse(title, url, TvType.TvSeries) {
-                this.posterUrl = poster
-                this.plot = description
-                this.year = year
-                this.tags = tags
-                this.episodes = episodes.mapIndexed { i, link ->
-                    newEpisode(link) {
-                        this.name = "Folge ${i + 1}"
-                        this.episode = i + 1
-                        this.posterUrl = poster
-                    }
+        if (episodes.size > 1) {
+            val episodeList = episodes.mapIndexed { i, link ->
+                newEpisode(link) {
+                    this.name = "Folge ${i + 1}"
+                    this.episode = i + 1
+                    this.posterUrl = poster
                 }
             }
-        } else {
-            newMovieLoadResponse(title, url, TvType.Movie, url) {
+            return newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodeList) {
                 this.posterUrl = poster
                 this.plot = description
                 this.year = year
                 this.tags = tags
             }
+        }
+
+        return newMovieLoadResponse(title, url, TvType.Movie, url) {
+            this.posterUrl = poster
+            this.plot = description
+            this.year = year
+            this.tags = tags
         }
     }
 
     // ---------- Links ----------
 
-    private fun collectSources(document: Document, base: String, out: MutableList<Pair<String, String?>>) {
+    private fun collectSources(document: Document, out: MutableList<Pair<String, String?>>) {
         document.select("iframe[src], iframe[data-src], embed[src]").forEach { el ->
-            val src = el.attr("src").ifBlank { el.attr("data-src") }.trim()
-            if (src.startsWith("http") || src.startsWith("//")) {
-                val clean = if (src.startsWith("//")) "https:$src" else src
-                out.add(clean to el.attr("data-quality").ifBlank { el.attr("title") })
-            }
+            var src = el.attr("src").ifBlank { el.attr("data-src") }.trim()
+            if (src.startsWith("//")) src = "https:$src"
+            if (src.startsWith("http")) out.add(src to el.attr("data-quality").ifBlank { el.attr("title") })
         }
-        document.select("[data-src*=/embed/], [data-iframe]").forEach { el ->
-            val src = el.attr("data-iframe").ifBlank { el.attr("data-src") }.trim()
+        document.select("[data-iframe]").forEach { el ->
+            val src = el.attr("data-iframe").trim()
             if (src.startsWith("http")) out.add(src to el.attr("data-quality"))
         }
         val html = document.html()
@@ -228,7 +230,7 @@ class KinogoProvider : MainAPI() {
                 return
             }
             val local = mutableListOf<Pair<String, String?>>()
-            collectSources(doc, pageUrl, local)
+            collectSources(doc, local)
             for ((src, quality) in local) {
                 if (src.contains("kinogo")) {
                     probe(src, depth + 1)
