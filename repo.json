@@ -3,6 +3,6 @@
   "description": "Kinogo.gs – Filme und Serien, HD-Hoster",
   "manifestVersion": 1,
   "pluginLists": [
-    "https://raw.githubusercontent.com/arthurdiwiwi13-a11y/kinogo-extension/main/plugins.json"
+    "https://raw.githubusercontent.com/arthurdiwiwi13-a11y/kinogo-extension/builds/plugins.json"
   ]
 }
