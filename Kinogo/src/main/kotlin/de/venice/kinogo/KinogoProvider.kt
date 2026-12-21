@@ -635,10 +635,6 @@ class KinogoProvider : MainAPI() {
         return out
     }
 
-    /**
-     * Holt eine Embed-Seite, zieht Videos und verschachtelte iframes raus
-     * und steigt bis Tiefe 2 weiter ab.
-     */
     private suspend fun harvest(
         embedUrl: String,
         referer: String,
@@ -747,7 +743,7 @@ class KinogoProvider : MainAPI() {
         }
     }
 
-    private fun emitRaw(urls: List<String>, referer: String, cb: (ExtractorLink) -> Unit) {
+    private suspend fun emitRaw(urls: List<String>, referer: String, cb: (ExtractorLink) -> Unit) {
         for (u in urls) {
             val link = newExtractorLink("Kinogo", "Kinogo (embed)", u, ExtractorLinkType.VIDEO) {
                 this.referer = referer
