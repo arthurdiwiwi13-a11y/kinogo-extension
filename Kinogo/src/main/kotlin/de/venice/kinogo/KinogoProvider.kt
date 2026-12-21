@@ -1,9 +1,10 @@
 package de.venice.kinogo
 
-import com.google.gson.JsonElement
-import com.google.gson.JsonParser
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
+import org.json.JSONArray
+import org.json.JSONObject
+import org.json.JSONTokener
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URI
@@ -42,12 +43,31 @@ class KinogoProvider : MainAPI() {
         return runCatching { URI(base).resolve(v).toString() }.getOrNull()
     }
 
+    private fun toAny(value: Any?): Any? = when (value) {
+        is JSONObject -> {
+            val map = LinkedHashMap<String, Any?>()
+            val keys = value.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                map[k] = toAny(value.opt(k))
+            }
+            map
+        }
+        is JSONArray -> {
+            val list = ArrayList<Any?>()
+            for (i in 0 until value.length()) list.add(toAny(value.opt(i)))
+            list
+        }
+        JSONObject.NULL -> null
+        else -> value
+    }
+
     // ---------- Startseite & Suche ----------
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val url = if (page <= 1) request.data else request.data.trimEnd('/') + "/page/$page/"
         val items = fetchList(url)
-        return HomePageResponse(listOf(HomePageList(request.name, items)))
+        return newHomePageResponse(request.name, items)
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
@@ -80,7 +100,7 @@ class KinogoProvider : MainAPI() {
 
             val poster = block.selectFirst("img")?.let { imgUrl(it, url) }
             val isSeries = href.contains("/serial", true) ||
-                block.selectFirst("span.serial, div.serial, span[class*=serial]") != null ||
+                block.selectFirst("span[class*=serial], div[class*=serial]") != null ||
                 title.contains("сезон", true)
 
             val item = newMovieSearchResponse(
@@ -157,7 +177,7 @@ class KinogoProvider : MainAPI() {
             ?.filter { it.isNotBlank() }?.distinct().orEmpty()
 
         val schedule = doc?.let { parseSchedule(it) } ?: emptyMap()
-        val inline = doc?.let { inlineFromPage(it, url) }
+        val inline = doc?.let { KinogoInline.parse(it.html()) }
         val isSeries = inline?.seasons?.isNotEmpty() == true ||
             schedule.isNotEmpty() ||
             doc?.selectFirst("div.js-series-season") != null ||
@@ -212,9 +232,8 @@ class KinogoProvider : MainAPI() {
             episodes.add(ep)
         }
 
-        val res = newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodes.sortedWith(
-            compareBy({ it.season ?: 0 }, { it.episode ?: 0 })
-        ))
+        val sorted = episodes.sortedWith(compareBy({ it.season ?: 0 }, { it.episode ?: 0 }))
+        val res = newTvSeriesLoadResponse(title, url, TvType.TvSeries, sorted)
         res.posterUrl = poster
         res.plot = plot
         res.year = year
@@ -262,11 +281,6 @@ class KinogoProvider : MainAPI() {
             }
         }
         return out.toList()
-    }
-
-    private fun inlineFromPage(doc: Document, pageUrl: String): KinogoInline? {
-        KinogoInline.parse(doc.html())?.let { return it }
-        return null
     }
 
     // ---------- Links ----------
@@ -344,7 +358,6 @@ class KinogoProvider : MainAPI() {
                 type = ExtractorLinkType.VIDEO
             ) {
                 this.referer = referer
-                this.quality = Quality.Unknown
                 this.headers = mapOf("Referer" to referer, "User-Agent" to ua)
             }
         )
@@ -413,7 +426,25 @@ class KinogoProvider : MainAPI() {
         var b64 = chunks.joinToString("")
         while (b64.length % 4 != 0) b64 += "="
         val json = jsUnescape(String(android.util.Base64.decode(b64, android.util.Base64.DEFAULT)))
-        return runCatching { parseJson<List<KinogoTrack>>(json) }.getOrDefault(emptyList())
+        val arr = runCatching { JSONArray(json) }.getOrNull() ?: return emptyList()
+        val out = ArrayList<KinogoTrack>()
+        for (i in 0 until arr.length()) {
+            out.add(track(arr.optJSONObject(i)))
+        }
+        return out
+    }
+
+    private fun track(o: JSONObject?): KinogoTrack {
+        if (o == null) return KinogoTrack()
+        val folderArr = o.optJSONArray("folder")
+        val folder = folderArr?.let { f ->
+            (0 until f.length()).mapNotNull { track(f.optJSONObject(it)) }
+        }
+        return KinogoTrack(
+            o.optString("title").ifBlank { null },
+            toAny(o.opt("data")),
+            folder
+        )
     }
 
     private fun jsUnescape(s: String): String {
@@ -506,12 +537,47 @@ class KinogoInline(
 
         private fun seasons(body: String): List<KinogoSeason> {
             val json = jsonArrayAfter("seasons: ", body) ?: return emptyList()
-            return runCatching { parseJson<List<KinogoSeason>>(json) }.getOrDefault(emptyList())
+            val arr = runCatching { JSONArray(json) }.getOrNull() ?: return emptyList()
+            val out = ArrayList<KinogoSeason>()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val epsArr = o.optJSONArray("episodes") ?: continue
+                val eps = ArrayList<KinogoEpisode>()
+                for (j in 0 until epsArr.length()) {
+                    val e = epsArr.optJSONObject(j) ?: continue
+                    val nArr = e.optJSONObject("audio")?.optJSONArray("names")
+                    val audio = nArr?.let { n ->
+                        KinogoAudio((0 until n.length()).map { n.optString(it) })
+                    }
+                    val cArr = e.optJSONArray("cc")
+                    val cc = cArr?.let { c ->
+                        (0 until c.length()).mapNotNull { k ->
+                            c.optJSONObject(k)?.let { s ->
+                                KinogoSub(
+                                    s.optString("url").ifBlank { null },
+                                    s.optString("name").ifBlank { null }
+                                )
+                            }
+                        }
+                    }
+                    eps.add(
+                        KinogoEpisode(
+                            e.optString("episode").ifBlank { null },
+                            e.optString("hls").ifBlank { null },
+                            audio,
+                            cc
+                        )
+                    )
+                }
+                out.add(KinogoSeason(o.optInt("season", 0), eps))
+            }
+            return out
         }
 
         private fun names(body: String): List<String> {
             val json = jsonArrayAfter("\"names\":", body) ?: return emptyList()
-            return runCatching { parseJson<List<String>>(json) }.getOrDefault(emptyList())
+            val arr = runCatching { JSONArray(json) }.getOrNull() ?: return emptyList()
+            return (0 until arr.length()).map { arr.optString(it) }.filter { it.isNotBlank() }
         }
 
         private fun subs(body: String): List<KinogoSub> {
@@ -520,7 +586,15 @@ class KinogoInline(
             val open = body.indexOf('[', key)
             if (open < 0) return emptyList()
             val json = balanced(body, open, '[', ']') ?: return emptyList()
-            return runCatching { parseJson<List<KinogoSub>>(json) }.getOrDefault(emptyList())
+            val arr = runCatching { JSONArray(json) }.getOrNull() ?: return emptyList()
+            return (0 until arr.length()).mapNotNull { i ->
+                arr.optJSONObject(i)?.let { o ->
+                    KinogoSub(
+                        o.optString("url").ifBlank { null },
+                        o.optString("name").ifBlank { null }
+                    )
+                }
+            }
         }
 
         private fun jsonArrayAfter(key: String, text: String): String? {
@@ -585,6 +659,6 @@ class KinogoSub(
 
 class KinogoTrack(
     var title: String? = null,
-    var data: JsonElement? = null,
+    var data: Any? = null,
     var folder: List<KinogoTrack>? = null
 )
