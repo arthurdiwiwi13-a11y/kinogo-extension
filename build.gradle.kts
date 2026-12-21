@@ -41,7 +41,7 @@ subprojects {
 
     android {
         namespace = "de.venice.kinogo"
-        compileSdk = 35
+        compileSdkVersion(35)
 
         defaultConfig {
             minSdk = 21
