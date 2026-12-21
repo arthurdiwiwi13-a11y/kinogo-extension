@@ -257,7 +257,7 @@ class KinogoProvider : MainAPI() {
         )
         val haystacks = mutableListOf(html)
         runCatching {
-            val decoded = java.net.URLDecoder.decode(html.replace("%", "%25").replace("%25%25", "%25"), "UTF-8")
+            val decoded = java.net.URLDecoder.decode(html, "UTF-8")
             if (decoded != html) haystacks.add(decoded)
         }
         for (hay in haystacks) {
@@ -598,7 +598,7 @@ class KinogoProvider : MainAPI() {
         return ok
     }
 
-    private fun emit(
+    private suspend fun emit(
         source: String,
         label: String,
         url: String,
