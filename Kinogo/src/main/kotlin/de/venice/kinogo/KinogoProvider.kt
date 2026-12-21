@@ -14,6 +14,7 @@ class KinogoProvider : MainAPI() {
     override val hasMainPage = true
     override var lang = "ru"
     override val hasQuickSearch = true
+    override val hasDownloadSupport = true
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
 
     override val mainPage = mainPageOf(
@@ -22,11 +23,10 @@ class KinogoProvider : MainAPI() {
         "/serial-online/" to "Serien"
     )
 
-    private val allohaApi = "https://api.alloha.tv/"
     private val ua =
-        "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+        "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
 
-    /** Collaps-Balancer. Einer davon ist fast immer aus DE erreichbar. */
+    /** Balancer-Hosts. Einer davon ist aus DE praktisch immer erreichbar. */
     private val embedMirrors = listOf(
         "ortified.ws", "datavex.ws", "corevia.ws", "embess.ws", "nextembed.ws",
         "embr.ws", "topdbltj.ws", "delivembd.ws", "hostemb.ws", "loadbox.ws",
@@ -37,22 +37,19 @@ class KinogoProvider : MainAPI() {
     private val proxies = listOf(
         "",
         "https://api.codetabs.com/v1/proxy?quest=",
-        "https://corsproxy.io/?url=",
         "https://api.allorigins.win/raw?url=",
         "https://cors.eu.org/"
     )
 
-    private fun headers() = mapOf(
-        "User-Agent" to ua,
-        "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language" to "ru-RU,ru;q=0.9,en;q=0.8"
-    )
-
-    private fun embedHeaders(referer: String) = mapOf(
-        "User-Agent" to ua,
-        "Referer" to referer,
-        "Origin" to mainUrl
-    )
+    private fun headers(ref: String? = null) = buildMap {
+        put("User-Agent", ua)
+        put("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+        put("Accept-Language", "ru-RU,ru;q=0.9,en;q=0.8")
+        if (!ref.isNullOrBlank()) {
+            put("Referer", ref)
+            put("Origin", origin(ref))
+        }
+    }
 
     private fun origin(url: String): String = runCatching {
         val u = URI(url)
@@ -60,7 +57,7 @@ class KinogoProvider : MainAPI() {
     }.getOrDefault("$mainUrl/")
 
     private fun absolutize(raw: String, base: String): String? {
-        val v = raw.trim()
+        val v = raw.trim().replace("\\/", "/")
         if (v.isEmpty()) return null
         if (v.startsWith("http://") || v.startsWith("https://")) return v
         if (v.startsWith("//")) return "https:$v"
@@ -77,17 +74,36 @@ class KinogoProvider : MainAPI() {
 
     private fun withEpisode(url: String, season: Int, episode: Int): String {
         if (season <= 0 || episode <= 0) return url
+        if (Regex("""[?&]season=""").containsMatchIn(url)) return url
         val sep = if (url.indexOf('?') >= 0) "&" else "?"
         return "$url${sep}season=$season&episode=$episode"
     }
 
     private fun isGeoBlocked(html: String): Boolean {
-        if (html.length < 200) return true
+        if (html.length < 160) return true
         val low = html.lowercase()
+        if (low.indexOf("заблокирован") >= 0) return true
         if (low.indexOf("недоступен в вашем регионе") >= 0) return true
         if (low.indexOf("доступ ограничен") >= 0) return true
         if (low.indexOf("geo") >= 0 && low.indexOf("block") >= 0) return true
         return false
+    }
+
+    private fun mirrorSwap(url: String): List<String> {
+        val out = mutableListOf(url)
+        val host = runCatching { URI(url).host }.getOrDefault("")
+        if (host.isBlank()) return out
+        for (m in embedMirrors) {
+            if (host == m || host == "api.$m" || host.endsWith(".$m")) continue
+            out.add(url.replaceFirst(host, "api.$m"))
+        }
+        return out
+    }
+
+    private fun qualityOf(key: String): Int {
+        val low = key.lowercase()
+        if (low.contains("2160") || low.contains("4k")) return 2160
+        return Regex("""(\d{3,4})""").find(low)?.groupValues?.get(1)?.toIntOrNull() ?: 0
     }
 
     // ---------- Startseite & Suche ----------
@@ -127,7 +143,7 @@ class KinogoProvider : MainAPI() {
     }
 
     private suspend fun getDoc(url: String): Document? = runCatching {
-        app.get(url, referer = "$mainUrl/", headers = headers()).document
+        app.get(url, referer = "$mainUrl/", headers = headers("$mainUrl/")).document
     }.getOrNull()
 
     private fun parseCards(doc: Document, base: String): List<SearchResponse> {
@@ -171,32 +187,40 @@ class KinogoProvider : MainAPI() {
         return absolutize(raw, base)
     }
 
-    // ---------- Player-Kandidaten finden ----------
+    // ---------- Player-Quellen finden ----------
 
-    private fun findAlloha(doc: Document): Pair<String, String>? {
+    private fun playerValues(doc: Document): List<String> {
         val values = mutableListOf<String>()
-        for (el in doc.select("iframe[data-src], iframe[src], [data-src], [data-url]")) {
+        for (el in doc.select("iframe[data-src], iframe[src], [data-src], [data-url], [data-player], [data-iframe]")) {
             values.add(el.attr("data-src"))
             values.add(el.attr("src"))
             values.add(el.attr("data-url"))
+            values.add(el.attr("data-player"))
+            values.add(el.attr("data-iframe"))
         }
-        for (v in values) {
-            if (v.indexOf("token_movie=") < 0) continue
-            val tm = Regex("""token_movie=([A-Za-z0-9]+)""").find(v)?.groupValues?.get(1)
-            val tk = Regex("""[?&]token=(?!movie)([A-Za-z0-9]+)""").find(v)?.groupValues?.get(1)
+        for (script in doc.select("script")) {
+            val text = script.data() + "\n" + script.html()
+            if (text.isBlank()) continue
+            for (m in Regex("""https?:\\?/\\?/[^"'\s<>()]+""").findAll(text)) {
+                values.add(m.value.replace("\\/", "/"))
+            }
+            values.add(text)
+        }
+        return values
+    }
+
+    private fun findAlloha(doc: Document): Pair<String, String>? {
+        for (v in playerValues(doc)) {
+            if (v.indexOf("token_movie") < 0) continue
+            val tm = Regex("""token_movie["']?\s*[:=]\s*["']?([A-Za-z0-9]+)""").find(v)?.groupValues?.get(1)
+            val tk = Regex("""[?&"' ]token["']?\s*[:=]\s*["']?(?!movie)([A-Za-z0-9]+)""").find(v)?.groupValues?.get(1)
             if (tm != null && tk != null) return tm to tk
         }
         return null
     }
 
     private fun findEmbed(doc: Document): String? {
-        val values = mutableListOf<String>()
-        for (el in doc.select("iframe[data-src], iframe[src], [data-src], [data-url]")) {
-            values.add(el.attr("data-src"))
-            values.add(el.attr("src"))
-            values.add(el.attr("data-url"))
-        }
-        for (v in values) {
+        for (v in playerValues(doc)) {
             if (v.indexOf("/embed/") < 0) continue
             if (v.indexOf("youtube", 0, true) >= 0) continue
             val abs = if (v.startsWith("//")) "https:$v" else v
@@ -207,7 +231,6 @@ class KinogoProvider : MainAPI() {
 
     private fun playerCandidates(doc: Document, pageUrl: String): List<String> {
         val out = LinkedHashSet<String>()
-
         fun add(raw: String?) {
             val v = raw?.trim().orEmpty()
             if (v.isEmpty() || v == "#" || v == "0") return
@@ -218,11 +241,10 @@ class KinogoProvider : MainAPI() {
             if (low.indexOf("youtube") >= 0 || low.indexOf("youtu.be") >= 0) return
             if (low.indexOf("trailer") >= 0 || low.indexOf("трейлер") >= 0) return
             if (low.indexOf("/uploads/") >= 0) return
-            if (low.indexOf("/embed/") >= 0 || low.indexOf("player") >= 0 ||
-                low.indexOf("token_movie") >= 0
-            ) out.add(abs)
+            if (low.indexOf("/embed/") >= 0 || low.indexOf("player") >= 0 || low.indexOf("token_movie") >= 0) {
+                out.add(abs)
+            }
         }
-
         for (el in doc.select("iframe[data-src], iframe[src], [data-src], [data-url], [data-player]")) {
             add(el.attr("data-src"))
             add(el.attr("src"))
@@ -232,23 +254,32 @@ class KinogoProvider : MainAPI() {
         for (script in doc.select("script")) {
             val text = script.data() + "\n" + script.html()
             if (text.isBlank()) continue
-            for (m in Regex("""https?://[^"'\s<>()]+""").findAll(text)) {
-                add(m.value.replace("\\/", "/"))
-            }
+            for (m in Regex("""https?://[^"'\s<>()]+""").findAll(text)) add(m.value.replace("\\/", "/"))
         }
         return out.toList()
     }
 
     // ---------- Alloha-API ----------
 
-    private suspend fun allohaData(tokenMovie: String, token: String, referer: String): JSONObject? {
-        val url = "$allohaApi?token_movie=$tokenMovie&token=$token"
-        val body = runCatching {
-            app.get(url, referer = referer, headers = embedHeaders(referer)).text
-        }.getOrNull() ?: return null
-        val root = runCatching { JSONObject(body) }.getOrNull() ?: return null
-        if (!root.optString("status").equals("success", true)) return null
-        return root.optJSONObject("data")
+    private suspend fun allohaData(tm: String, tk: String, referer: String): JSONObject? {
+        val query = "?token=$tk&token_movie=$tm"
+        val targets = mutableListOf("https://api.alloha.tv/$query")
+        for (m in embedMirrors) targets.add("https://api.$m/$query")
+
+        for (proxy in proxies) {
+            for (t in targets) {
+                val body = runCatching {
+                    app.get(viaProxy(proxy, t), referer = referer, headers = headers(referer)).text
+                }.getOrNull() ?: continue
+                val trimmed = body.trimStart()
+                if (!trimmed.startsWith("{")) continue
+                val root = runCatching { JSONObject(trimmed) }.getOrNull() ?: continue
+                if (!root.optString("status").equals("success", true)) continue
+                val data = root.optJSONObject("data") ?: continue
+                if (data.has("seasons") || data.has("movie") || data.has("iframe")) return data
+            }
+        }
+        return null
     }
 
     // ---------- Collaps-Tree ----------
@@ -264,11 +295,9 @@ class KinogoProvider : MainAPI() {
             if (inStr != null) {
                 if (c == '\\') i++ else if (c == inStr) inStr = null
             } else {
-                if (c == '"' || c == '\'') {
-                    inStr = c
-                } else if (c == '[') {
-                    depth++
-                } else if (c == ']') {
+                if (c == '"' || c == '\'') inStr = c
+                else if (c == '[') depth++
+                else if (c == ']') {
                     depth--
                     if (depth == 0) return text.substring(start, i + 1)
                 }
@@ -292,26 +321,60 @@ class KinogoProvider : MainAPI() {
         return s to e
     }
 
-    private fun collectDirect(value: Any?, out: MutableList<String>) {
-        if (value is JSONObject) {
-            for (k in value.keys()) collectDirect(value.opt(k), out)
-            return
-        }
-        if (value is JSONArray) {
-            for (i in 0 until value.length()) collectDirect(value.opt(i), out)
-            return
-        }
-        if (value is String) {
-            val v = value.trim()
-            if (!v.startsWith("http") && !v.startsWith("//")) return
-            val abs = if (v.startsWith("//")) "https:$v" else v
-            val low = abs.lowercase()
-            if (low.indexOf(".m3u8") >= 0 || low.indexOf(".mpd") >= 0 || low.indexOf(".mp4") >= 0 ||
-                low.indexOf("/embed/") >= 0 || low.indexOf("token_movie") >= 0
-            ) {
-                if (!out.contains(abs)) out.add(abs)
+    private fun collectVideos(value: Any?, quality: Int, out: MutableList<Triple<String, String, Int>>) {
+        when (value) {
+            is JSONObject -> for (k in value.keys()) {
+                val q = qualityOf(k).takeIf { it > 0 } ?: quality
+                collectVideos(value.opt(k), q, out)
+            }
+            is JSONArray -> for (i in 0 until value.length()) collectVideos(value.opt(i), quality, out)
+            is String -> {
+                val abs = absolutize(value, "https://api.alloha.tv/") ?: return
+                val low = abs.lowercase()
+                val type = when {
+                    low.contains(".m3u8") -> "hls"
+                    low.contains(".mp4") -> "mp4"
+                    low.contains(".mpd") -> "dash"
+                    low.contains("/embed/") || low.contains("token_movie") -> "embed"
+                    else -> return
+                }
+                if (out.none { it.second == abs }) out.add(Triple(type, abs, quality))
             }
         }
+    }
+
+    private fun pickEpisode(
+        data: JSONObject,
+        season: Int,
+        episode: Int,
+        out: MutableList<Triple<String, String, Int>>
+    ) {
+        val seasons = data.optJSONObject("seasons")
+        var node: Any? = null
+        if (seasons != null) {
+            val sk = if (season > 0) season.toString()
+            else seasons.keys().asSequence().minByOrNull { it.toIntOrNull() ?: 9999 }
+            node = sk?.let { seasons.opt(it) }
+            if (node is JSONObject) {
+                val eps = node.opt("episodes")
+                if (eps != null) {
+                    node = if (episode > 0) {
+                        (eps as? JSONObject)?.opt(episode.toString())
+                            ?: (eps as? JSONArray)?.let { arr ->
+                                (0 until arr.length()).map { arr.opt(it) }
+                                    .firstOrNull { (it as? JSONObject)?.optInt("episode") == episode }
+                            }
+                    } else {
+                        (eps as? JSONObject)?.let { e ->
+                            e.keys().minByOrNull { it.toIntOrNull() ?: 9999 }?.let { e.opt(it) }
+                        }
+                    }
+                }
+            }
+        }
+        if (node == null) node = data
+        collectVideos(node, 0, out)
+        if (out.none { it.first != "embed" } && seasons != null) collectVideos(seasons, 0, out)
     }
 
     private fun episodesFromTree(tree: JSONArray): List<Pair<Int, Int>> {
@@ -335,6 +398,23 @@ class KinogoProvider : MainAPI() {
         }
         return out
     }
+
+    // ---------- Datenpacket ----------
+
+    private fun pack(
+        pageUrl: String,
+        season: Int,
+        episode: Int,
+        alloha: Pair<String, String>?,
+        embed: String?
+    ): String = JSONObject()
+        .put("u", pageUrl)
+        .put("s", season)
+        .put("e", episode)
+        .put("tm", alloha?.first.orEmpty())
+        .put("tk", alloha?.second.orEmpty())
+        .put("em", embed.orEmpty())
+        .toString()
 
     // ---------- Detailseite ----------
 
@@ -360,7 +440,7 @@ class KinogoProvider : MainAPI() {
             doc?.selectFirst("a[href*=/serial-online/]") != null
 
         if (!isSeries) {
-            val res = newMovieLoadResponse(title, url, TvType.Movie, url)
+            val res = newMovieLoadResponse(title, url, TvType.Movie, pack(url, 0, 0, alloha, embed))
             res.posterUrl = poster
             res.plot = plot
             res.year = year
@@ -383,12 +463,10 @@ class KinogoProvider : MainAPI() {
                         numbers.add(epContainer.optJSONObject(j)?.optInt("episode") ?: (j + 1))
                     }
                 } else if (epContainer is JSONObject) {
-                    for (k in epContainer.keys()) {
-                        k.toIntOrNull()?.let { numbers.add(it) }
-                    }
+                    for (k in epContainer.keys()) k.toIntOrNull()?.let { numbers.add(it) }
                 }
                 for (eNum in numbers.distinct().sorted()) {
-                    val ep = newEpisode(joinData(url, sNum, eNum, alloha, embed))
+                    val ep = newEpisode(pack(url, sNum, eNum, alloha, embed))
                     ep.season = sNum
                     ep.episode = eNum
                     ep.name = "S${sNum}E$eNum"
@@ -399,11 +477,11 @@ class KinogoProvider : MainAPI() {
 
         // 2) Season-Tree aus dem Embed
         if (episodes.isEmpty() && embed != null) {
-            val html = fetchEmbed(embed, url, 0, 0)
+            val html = fetchEmbedRaw(embed, url, 0, 0)
             val tree = if (html != null) parseSeasonTree(html) else null
             if (tree != null) {
                 for (pair in episodesFromTree(tree)) {
-                    val ep = newEpisode(joinData(url, pair.first, pair.second, alloha, embed))
+                    val ep = newEpisode(pack(url, pair.first, pair.second, alloha, embed))
                     ep.season = pair.first
                     ep.episode = pair.second
                     ep.name = "S${pair.first}E${pair.second}"
@@ -415,7 +493,7 @@ class KinogoProvider : MainAPI() {
         // 3) Tabellen-Fallback
         if (episodes.isEmpty()) {
             for (pair in parseSchedule(doc)) {
-                val ep = newEpisode(joinData(url, pair.first, pair.second, alloha, embed))
+                val ep = newEpisode(pack(url, pair.first, pair.second, alloha, embed))
                 ep.season = pair.first
                 ep.episode = pair.second
                 ep.name = "S${pair.first}E${pair.second}"
@@ -424,7 +502,7 @@ class KinogoProvider : MainAPI() {
         }
 
         if (episodes.isEmpty()) {
-            val ep = newEpisode(joinData(url, 1, 1, alloha, embed))
+            val ep = newEpisode(pack(url, 1, 1, alloha, embed))
             ep.season = 1
             ep.episode = 1
             ep.name = "Ansehen"
@@ -443,21 +521,6 @@ class KinogoProvider : MainAPI() {
         return res
     }
 
-    private fun joinData(
-        pageUrl: String,
-        season: Int,
-        episode: Int,
-        alloha: Pair<String, String>?,
-        embed: String?
-    ): String = listOf(
-        pageUrl,
-        season.toString(),
-        episode.toString(),
-        alloha?.first.orEmpty(),
-        alloha?.second.orEmpty(),
-        embed.orEmpty()
-    ).joinToString("|")
-
     private fun parseSchedule(doc: Document?): List<Pair<Int, Int>> {
         if (doc == null) return emptyList()
         val out = mutableListOf<Pair<Int, Int>>()
@@ -469,40 +532,106 @@ class KinogoProvider : MainAPI() {
                 val ep = Regex("""(\d+)""").find(label)?.groupValues?.get(1)?.toIntOrNull() ?: continue
                 out.add(season to ep)
             }
+            val dataAttrs = Regex("""data-season=["']?(\d+)["']?[^>]*data-episode=["']?(\d+)""").findAll(block.html())
+            for (m in dataAttrs) {
+                val s = m.groupValues[1].toIntOrNull() ?: continue
+                val e = m.groupValues[2].toIntOrNull() ?: continue
+                out.add(s to e)
+            }
         }
         return out
     }
 
-    // ---------- Links ----------
+    // ---------- Auflösen ----------
 
-    private suspend fun fetchEmbed(embedUrl: String, pageUrl: String, season: Int, episode: Int): String? {
-        val host = runCatching { URI(embedUrl).host }.getOrDefault("")
-        val targets = mutableListOf(embedUrl)
-        if (host.isNotEmpty()) {
-            for (mirror in embedMirrors) {
-                if (host == "api.$mirror" || host.endsWith(".$mirror")) continue
-                val swapped = embedUrl.replaceFirst(host, "api.$mirror")
-                if (!targets.contains(swapped)) targets.add(swapped)
-            }
-        }
-
+    private suspend fun fetchEmbedRaw(
+        embedUrl: String,
+        pageUrl: String,
+        season: Int,
+        episode: Int
+    ): String? {
         for (proxy in proxies) {
-            for (target in targets) {
+            for (target in mirrorSwap(embedUrl)) {
                 val url = withEpisode(viaProxy(proxy, target), season, episode)
                 val html = runCatching {
-                    app.get(url, referer = pageUrl, headers = embedHeaders(pageUrl)).text
+                    app.get(url, referer = pageUrl, headers = headers(pageUrl)).text
                 }.getOrNull() ?: continue
-                if (isGeoBlocked(html)) continue
-                if (html.indexOf("token_movie=") >= 0 || html.indexOf(".m3u8") >= 0 ||
+                if (html.length < 200 || isGeoBlocked(html)) continue
+                if (html.indexOf("token_movie") >= 0 || html.indexOf(".m3u8") >= 0 ||
                     html.indexOf(".mpd") >= 0 || html.indexOf("seasons") >= 0
-                ) {
-                    val via = if (proxy.isEmpty()) "direkt" else proxy
-                    println("Kinogo: Embed ok via $via / $host")
-                    return html
-                }
+                ) return html
             }
         }
         return null
+    }
+
+    private suspend fun resolveEmbed(
+        embedUrl: String,
+        pageUrl: String,
+        season: Int,
+        episode: Int
+    ): List<Triple<String, String, Int>> {
+        for (proxy in proxies) {
+            for (target in mirrorSwap(embedUrl)) {
+                val url = withEpisode(viaProxy(proxy, target), season, episode)
+                val html = runCatching {
+                    app.get(url, referer = pageUrl, headers = headers(pageUrl)).text
+                }.getOrNull() ?: continue
+                if (html.length < 200 || isGeoBlocked(html)) continue
+
+                val out = mutableListOf<Triple<String, String, Int>>()
+                val tree = parseSeasonTree(html)
+                if (tree != null) {
+                    val cur = currentSelection(html)
+                    val ws = if (season > 0) season else cur.first
+                    val we = if (episode > 0) episode else cur.second
+                    val sObj = (0 until tree.length()).mapNotNull { tree.optJSONObject(it) }
+                        .firstOrNull { ws <= 0 || it.optInt("season") == ws }
+                    val eps = sObj?.opt("episodes")
+                    val eObj: Any? = when {
+                        eps is JSONArray -> (0 until eps.length()).mapNotNull { eps.optJSONObject(it) }
+                            .firstOrNull { we <= 0 || it.optInt("episode") == we }
+                        eps is JSONObject -> eps.keys()
+                            .firstOrNull { we <= 0 || it == we.toString() }?.let { eps.opt(it) }
+                        else -> null
+                    }
+                    collectVideos(eObj, 0, out)
+                }
+
+                if (out.none { it.first != "embed" }) {
+                    for (m in Regex("""https?://[^"'\s<>()\\]+\.(?:m3u8|mpd|mp4)[^"'\s<>()\\]*""").findAll(html)) {
+                        val v = m.value.replace("\\/", "/")
+                        val type = if (v.contains(".mp4")) "mp4" else if (v.contains(".mpd")) "dash" else "hls"
+                        if (out.none { it.second == v }) out.add(Triple(type, v, 0))
+                    }
+                }
+                if (out.isNotEmpty()) return out
+            }
+        }
+        return emptyList()
+    }
+
+    private fun emitVideos(
+        list: List<Triple<String, String, Int>>,
+        referer: String,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        for ((type, url, q) in list.distinctBy { it.second }) {
+            if (type == "embed") continue
+            val linkType = when (type) {
+                "mp4" -> ExtractorLinkType.VIDEO
+                "dash" -> ExtractorLinkType.DASH
+                else -> ExtractorLinkType.M3U8
+            }
+            val label = if (q > 0) "Kinogo ${q}p" else "Kinogo"
+            callback(
+                newExtractorLink("Kinogo", label, url, linkType) {
+                    this.referer = referer
+                    this.headers = mapOf("User-Agent" to ua, "Referer" to referer)
+                    if (q > 0) this.quality = q
+                }
+            )
+        }
     }
 
     override suspend fun loadLinks(
@@ -511,155 +640,85 @@ class KinogoProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val parts = data.split("|")
-        val pageUrl = parts.getOrNull(0) ?: return false
-        val season = parts.getOrNull(1)?.toIntOrNull() ?: 0
-        val episode = parts.getOrNull(2)?.toIntOrNull() ?: 0
-        val tokenMovie = parts.getOrNull(3).orEmpty()
-        val token = parts.getOrNull(4).orEmpty()
-        val embedBase = parts.getOrNull(5).orEmpty()
+        val o = runCatching { JSONObject(data) }.getOrNull() ?: return false
+        val pageUrl = o.optString("u").ifBlank { return false }
+        val season = o.optInt("s")
+        val episode = o.optInt("e")
+        val tm = o.optString("tm")
+        val tk = o.optString("tk")
+        val em = o.optString("em")
 
-        var found = false
+        // 1) Alloha-API pro Folge
+        if (tm.isNotEmpty() && tk.isNotEmpty()) {
+            val ref = if (em.isNotEmpty()) origin(em) else "$mainUrl/"
+            val d = allohaData(tm, tk, ref)
+            if (d != null) {
+                val vids = mutableListOf<Triple<String, String, Int>>()
+                pickEpisode(d, season, episode, vids)
+                val playable = vids.filter { it.first != "embed" }
+                if (playable.isNotEmpty()) {
+                    emitVideos(playable, ref, callback)
+                    return true
+                }
+                for ((_, u, _) in vids.filter { it.first == "embed" }) {
+                    val r = resolveEmbed(u, pageUrl, season, episode)
+                    if (r.isNotEmpty()) {
+                        emitVideos(r, origin(u), callback)
+                        return true
+                    }
+                }
+            }
+        }
 
-        if (embedBase.isNotEmpty()) {
-            found = tryEmbed(embedBase, pageUrl, season, episode, callback)
-        }
-        if (!found && tokenMovie.isNotEmpty() && token.isNotEmpty()) {
-            found = tryAlloha(tokenMovie, token, pageUrl, season, episode, callback)
-        }
-        if (!found) {
-            found = tryPageScan(pageUrl, season, episode, subtitleCallback, callback)
+        // 2) Embed direkt
+        if (em.isNotEmpty()) {
+            val r = resolveEmbed(em, pageUrl, season, episode)
+            if (r.isNotEmpty()) {
+                emitVideos(r, origin(em), callback)
+                return true
+            }
         }
 
+        // 3) Seite neu scannen
+        val found = tryPageScan(pageUrl, season, episode, callback)
         if (!found) println("Kinogo: loadLinks $pageUrl S$season E$episode -> false")
         return found
-    }
-
-    private suspend fun tryEmbed(
-        embedUrl: String,
-        pageUrl: String,
-        season: Int,
-        episode: Int,
-        callback: (ExtractorLink) -> Unit
-    ): Boolean {
-        val html = fetchEmbed(embedUrl, pageUrl, season, episode) ?: return false
-        return emitFromEmbedHtml(html, pageUrl, season, episode, callback)
-    }
-
-    private suspend fun tryAlloha(
-        tokenMovie: String,
-        token: String,
-        pageUrl: String,
-        season: Int,
-        episode: Int,
-        callback: (ExtractorLink) -> Unit
-    ): Boolean {
-        val data = allohaData(tokenMovie, token, pageUrl) ?: return false
-        val seasons = data.optJSONObject("seasons") ?: return false
-        val label = if (season > 0 && episode > 0) "S${season}E$episode" else "Film"
-
-        val sKey = if (season > 0) season.toString() else seasons.keys().asSequence().firstOrNull()
-        if (sKey == null) return false
-        val epContainer = seasons.optJSONObject(sKey)?.opt("episodes") ?: return false
-
-        val urls = mutableListOf<String>()
-        if (epContainer is JSONArray) {
-            for (j in 0 until epContainer.length()) {
-                val o = epContainer.optJSONObject(j) ?: continue
-                if (episode > 0 && o.optInt("episode") != episode) continue
-                collectDirect(o, urls)
-            }
-        } else if (epContainer is JSONObject) {
-            for (k in epContainer.keys()) {
-                if (episode > 0 && k != episode.toString()) continue
-                collectDirect(epContainer.opt(k), urls)
-            }
-        }
-
-        for (u in urls) emit("Kinogo", label, absolutize(u, pageUrl) ?: u, pageUrl, callback)
-        return urls.isNotEmpty()
-    }
-
-    private suspend fun emitFromEmbedHtml(
-        html: String,
-        pageUrl: String,
-        season: Int,
-        episode: Int,
-        callback: (ExtractorLink) -> Unit
-    ): Boolean {
-        val tree = parseSeasonTree(html)
-        val urls = mutableListOf<String>()
-
-        if (tree != null) {
-            val current = currentSelection(html)
-            val wantSeason = if (season > 0) season else current.first
-            val wantEpisode = if (episode > 0) episode else current.second
-
-            var seasonObj: JSONObject? = null
-            for (i in 0 until tree.length()) {
-                val o = tree.optJSONObject(i) ?: continue
-                if (wantSeason > 0 && o.optInt("season") == wantSeason) {
-                    seasonObj = o
-                    break
-                }
-            }
-            if (seasonObj == null && wantSeason <= 0) seasonObj = tree.optJSONObject(0)
-
-            val eps = seasonObj?.opt("episodes")
-            if (eps is JSONArray) {
-                for (j in 0 until eps.length()) {
-                    val o = eps.optJSONObject(j) ?: continue
-                    if (wantEpisode > 0 && o.optInt("episode") != wantEpisode) continue
-                    collectDirect(o, urls)
-                    if (urls.isNotEmpty()) break
-                }
-            } else if (eps is JSONObject) {
-                for (k in eps.keys()) {
-                    if (wantEpisode > 0 && k != wantEpisode.toString()) continue
-                    collectDirect(eps.opt(k), urls)
-                    if (urls.isNotEmpty()) break
-                }
-            }
-        }
-
-        if (urls.isEmpty()) {
-            for (m in Regex("""https?://[^"'\s<>()]+\.(?:m3u8|mpd|mp4)[^"'\s<>()]*""").findAll(html)) {
-                if (!urls.contains(m.value)) urls.add(m.value)
-            }
-        }
-
-        val label = if (season > 0 && episode > 0) "S${season}E$episode" else "Film"
-        for (u in urls) emit("Kinogo", label, absolutize(u, pageUrl) ?: u, pageUrl, callback)
-        return urls.isNotEmpty()
     }
 
     private suspend fun tryPageScan(
         pageUrl: String,
         season: Int,
         episode: Int,
-        subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         val pageHtml = runCatching {
-            app.get(pageUrl, referer = "$mainUrl/", headers = headers()).text
+            app.get(pageUrl, referer = "$mainUrl/", headers = headers("$mainUrl/")).text
         }.getOrNull() ?: return false
 
         val doc = org.jsoup.Jsoup.parse(pageHtml, pageUrl)
-        val label = if (season > 0 && episode > 0) "S${season}E$episode" else "Film"
 
-        for (candidate in playerCandidates(doc, pageUrl)) {
-            if (candidate.indexOf("token_movie=") >= 0) {
-                val tm = Regex("""token_movie=([A-Za-z0-9]+)""").find(candidate)?.groupValues?.get(1)
-                val tk = Regex("""[?&]token=(?!movie)([A-Za-z0-9]+)""").find(candidate)?.groupValues?.get(1)
-                if (tm != null && tk != null) {
-                    if (tryAlloha(tm, tk, pageUrl, season, episode, callback)) return true
+        val alloha = findAlloha(doc)
+        if (alloha != null) {
+            val ref = "$mainUrl/"
+            val d = allohaData(alloha.first, alloha.second, ref)
+            if (d != null) {
+                val vids = mutableListOf<Triple<String, String, Int>>()
+                pickEpisode(d, season, episode, vids)
+                val playable = vids.filter { it.first != "embed" }
+                if (playable.isNotEmpty()) {
+                    emitVideos(playable, ref, callback)
+                    return true
                 }
             }
-            val html = runCatching {
-                app.get(candidate, referer = pageUrl, headers = embedHeaders(pageUrl)).text
-            }.getOrNull() ?: continue
-            if (isGeoBlocked(html)) continue
-            if (emitFromEmbedHtml(html, pageUrl, season, episode, callback)) return true
         }
 
-        for (m in Regex("""https?://[^"'\s<>()]+\.(?:m3u8|mpd)[^"'\s<>()]*""
+        for (candidate in playerCandidates(doc, pageUrl)) {
+            val r = resolveEmbed(candidate, pageUrl, season, episode)
+            if (r.isNotEmpty()) {
+                emitVideos(r, origin(candidate), callback)
+                return true
+            }
+        }
+        return false
+    }
+}
