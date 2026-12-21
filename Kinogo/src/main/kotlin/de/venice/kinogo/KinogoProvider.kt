@@ -527,7 +527,8 @@ class KinogoProvider : MainAPI() {
                 }.getOrNull() ?: continue
                 if (isGeoBlocked(html)) continue
                 if (emitFromEmbedHtml(html, pageUrl, season, episode, callback)) {
-                    println("Kinogo: Embed ok via ${if (proxy.isEmpty()) "direkt" else proxy} / ${URI(target).host}")
+                    val via = if (proxy.isEmpty()) "direkt" else proxy
+                    println("Kinogo: Embed ok via $via / ${URI(target).host}")
                     return true
                 }
             }
@@ -535,7 +536,7 @@ class KinogoProvider : MainAPI() {
         return false
     }
 
-    private fun emitFromEmbedHtml(
+    private suspend fun emitFromEmbedHtml(
         html: String,
         pageUrl: String,
         season: Int,
@@ -633,7 +634,6 @@ class KinogoProvider : MainAPI() {
             }
         }
 
-        var ok = false
         for (proxy in proxies) {
             for (target in targets) {
                 val url = withEpisode(viaProxy(proxy, target), season, episode)
@@ -651,12 +651,11 @@ class KinogoProvider : MainAPI() {
                 if (runCatching { loadExtractor(url, pageUrl, subtitleCallback, callback) }
                         .getOrDefault(false)
                 ) {
-                    ok = true
                     return true
                 }
             }
         }
-        return ok
+        return false
     }
 
     private suspend fun tryPageScan(
