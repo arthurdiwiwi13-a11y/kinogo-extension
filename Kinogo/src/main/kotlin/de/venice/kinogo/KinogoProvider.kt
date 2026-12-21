@@ -140,6 +140,12 @@ class KinogoProvider : MainAPI() {
         }
     }
 
+    private fun addCand(cands: MutableList<String>, u: String) {
+        if (u.isBlank()) return
+        if (isJunk(u)) return
+        if (cands.none { it == u }) cands.add(u)
+    }
+
     private suspend fun fetchMany(
         urls: List<String>,
         referer: String,
@@ -643,7 +649,6 @@ class KinogoProvider : MainAPI() {
         return null
     }
 
-    /** Zieht ALLE brauchbaren URLs aus einem Dokument - auch aus escaped JS. */
     private fun deepScan(
         html: String,
         base: String,
@@ -767,4 +772,97 @@ class KinogoProvider : MainAPI() {
                 "dash" -> ExtractorLinkType.DASH
                 else -> ExtractorLinkType.M3U8
             }
-            val label
+            val label = if (q > 0) "Kinogo ${q}p" else "Kinogo"
+            val link = newExtractorLink("Kinogo", label, url, linkType) {
+                this.referer = referer
+                this.headers = mapOf("User-Agent" to ua, "Referer" to referer)
+                if (q > 0) this.quality = q
+            }
+            callback(link)
+        }
+    }
+
+    private suspend fun emitRaw(
+        urls: List<String>,
+        referer: String,
+        season: Int,
+        episode: Int,
+        cb: (ExtractorLink) -> Unit
+    ) {
+        for (u in urls) {
+            val full = withEpisode(u, season, episode)
+            val link = newExtractorLink("Kinogo", "Kinogo (embed)", full, ExtractorLinkType.VIDEO) {
+                this.referer = referer
+                this.headers = mapOf("User-Agent" to ua, "Referer" to referer)
+            }
+            cb(link)
+        }
+    }
+
+    override suspend fun loadLinks(
+        data: String,
+        isCasting: Boolean,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean = withTimeoutOrNull(50_000L) {
+        val o = runCatching { JSONObject(data) }.getOrNull() ?: return@withTimeoutOrNull false
+        val pageUrl = o.optString("u").ifBlank { return@withTimeoutOrNull false }
+        val season = o.optInt("s")
+        val episode = o.optInt("e")
+        val tm = o.optString("tm")
+        val tk = o.optString("tk")
+        val em = o.optString("em")
+
+        val playable = mutableListOf<Triple<String, String, Int>>()
+        val cands = mutableListOf<String>()
+
+        if (tm.isNotEmpty() && tk.isNotEmpty()) {
+            val ref = if (em.isNotEmpty()) origin(em) else "$mainUrl/"
+            val d = allohaData(tm, tk, ref)
+            if (d != null) {
+                val vids = mutableListOf<Triple<String, String, Int>>()
+                pickEpisode(d, season, episode, vids)
+                for (v in vids) {
+                    if (v.first == "embed") addCand(cands, v.second) else playable.add(v)
+                }
+            }
+        }
+
+        val pages = fetchMany(listOf(pageUrl), pageUrl, maxWait = 8_000L, want = 1)
+        val pageHtml = pages.firstOrNull()
+        if (pageHtml != null) {
+            val doc = org.jsoup.Jsoup.parse(pageHtml, pageUrl)
+            for (c in playerCandidates(doc, pageUrl)) addCand(cands, c)
+        }
+
+        addCand(cands, em)
+        println("Kinogo: S$season E$episode playable=${playable.size} cands=${cands.size}")
+
+        if (playable.none { it.first != "embed" }) {
+            for (u in cands.take(3).toList()) {
+                harvest(u, pageUrl, season, episode, 0, playable, cands)
+                if (playable.any { it.first != "embed" }) break
+            }
+        }
+
+        if (playable.any { it.first != "embed" }) {
+            emitVideos(playable, pageUrl, callback)
+            return@withTimeoutOrNull true
+        }
+
+        for (u in cands.take(12)) {
+            if (tryExtractor(u, pageUrl, subtitleCallback, callback)) return@withTimeoutOrNull true
+        }
+
+        if (cands.isNotEmpty()) {
+            emitRaw(cands.take(4), pageUrl, season, episode, callback)
+            return@withTimeoutOrNull true
+        }
+
+        println("Kinogo: loadLinks $pageUrl S$season E$episode -> false")
+        false
+    } ?: run {
+        println("Kinogo: Timeout bei $data")
+        false
+    }
+}
