@@ -33,9 +33,16 @@ class KinogoProvider : MainAPI() {
     }
 
     override suspend fun search(query: String): List<SearchResponse>? {
-        val encoded = URLEncoder.encode(query, "UTF-8")
-        val document = app.get("$mainUrl/index.php?do=search&subaction=search&story=$encoded", headers = headers).document
-        return parseItems(document)
+        val response = app.post(
+            "$mainUrl/index.php?do=search",
+            data = mapOf(
+                "do" to "search",
+                "subaction" to "search",
+                "story" to query
+            ),
+            headers = headers
+        ).document
+        return parseItems(response)
     }
 
     override suspend fun load(url: String): LoadResponse? {
@@ -45,11 +52,19 @@ class KinogoProvider : MainAPI() {
         val description = document.selectFirst("meta[name=description]")?.attr("content")?.trim() ?: ""
         val year = Regex("""\b(19|20)\d{2}\b""").find(title)?.value?.toIntOrNull()
 
-        // Serienerkennung: URL enthält "/serial" ODER Titel enthält "сезон"
-        val isSeries = url.contains("/serial", true) || title.contains("сезон", true)
+        // Serienerkennung: Titel enthält "сезон" oder URL enthält "/serial"
+        val isSeries = title.contains("сезон", true) || url.contains("/serial", true)
 
         return if (isSeries) {
-            val episodes = extractEpisodes(document, url)
+            // Da die Seite die Episoden per JS lädt, erstellen wir eine einzelne "Episode" (die Seite selbst)
+            val episodes = listOf(
+                newEpisode(url) {
+                    this.name = "Alle Folgen"
+                    this.season = 1
+                    this.episode = 1
+                    this.posterUrl = poster
+                }
+            )
             newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodes) {
                 this.posterUrl = poster
                 this.posterHeaders = headers + ("Referer" to "$mainUrl/")
@@ -78,7 +93,7 @@ class KinogoProvider : MainAPI() {
         // 1. Iframes durchsuchen
         document.select("iframe").forEach { iframe ->
             val src = iframe.attr("src").trim()
-            if (src.isNotEmpty()) {
+            if (src.isNotEmpty() && !src.contains("youtube") && !src.contains("trailer")) {
                 loadExtractor(fixUrl(src), "$mainUrl/", subtitleCallback, callback)
                 found = true
             }
@@ -125,13 +140,22 @@ class KinogoProvider : MainAPI() {
     }
 
     private fun parseItems(document: Document): List<SearchResponse> {
-        return document.select("div.short-story, article.short-story, div.movie-item").mapNotNull { element ->
-            val linkEl = element.selectFirst("a[href]") ?: return@mapNotNull null
-            val url = fixUrlNull(linkEl.attr("href")) ?: return@mapNotNull null
-            val title = element.selectFirst(".short-title, h2, h3")?.text()?.trim() ?: linkEl.text().trim()
+        // Suche alle Links, die auf .html enden und ein Bild enthalten
+        return document.select("a[href$='.html']").mapNotNull { link ->
+            val url = fixUrlNull(link.attr("href")) ?: return@mapNotNull null
+            // Nur Links, die ein Bild enthalten (Filmkacheln)
+            val img = link.selectFirst("img") ?: return@mapNotNull null
+
+            // Titel aus dem alt-Attribut des Bildes (z.B. "Постер Мстители: Доктор Дум (2026)")
+            val rawTitle = img.attr("alt").trim().ifEmpty { link.text().trim() }
+            val title = rawTitle.removePrefix("Постер ").trim()
             if (title.isBlank()) return@mapNotNull null
-            val poster = extractImageUrl(element)
-            val isSeries = url.contains("/serial", true) || title.contains("сезон", true)
+
+            // Poster-URL
+            val poster = fixUrlNull(img.attr("src")) ?: return@mapNotNull null
+
+            // Serienerkennung: Titel enthält "сезон"
+            val isSeries = title.contains("сезон", true)
 
             if (isSeries) {
                 newTvSeriesSearchResponse(title, url, TvType.TvSeries) {
@@ -145,39 +169,6 @@ class KinogoProvider : MainAPI() {
                 }
             }
         }.distinctBy { it.url }
-    }
-
-    private fun extractEpisodes(document: Document, pageUrl: String): List<Episode> {
-        val episodes = mutableListOf<Episode>()
-
-        // 1. Falls eine Episodenliste im HTML vorhanden ist (z. B. "Расписание сериала")
-        val episodeElements = document.select("div.serial-schedule a, div.episodes a, a[href*='episode']")
-        episodeElements.forEachIndexed { index, a ->
-            val epUrl = fixUrl(a.attr("href"))
-            val epNum = index + 1
-            episodes.add(
-                newEpisode(epUrl) {
-                    this.name = "Folge $epNum"
-                    this.episode = epNum
-                    this.season = 1
-                    this.posterUrl = extractPoster(document)
-                }
-            )
-        }
-
-        // 2. Falls keine Episoden gefunden wurden, aber es eine Serie ist: Dummy-Episode mit der Seiten-URL
-        if (episodes.isEmpty()) {
-            episodes.add(
-                newEpisode(pageUrl) {
-                    this.name = "Staffel 1 - Folge 1"
-                    this.season = 1
-                    this.episode = 1
-                    this.posterUrl = extractPoster(document)
-                }
-            )
-        }
-
-        return episodes
     }
 
     private fun extractPoster(document: Document): String? {
