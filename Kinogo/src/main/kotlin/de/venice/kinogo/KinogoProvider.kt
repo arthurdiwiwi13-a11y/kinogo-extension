@@ -4,7 +4,6 @@ import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
 import org.json.JSONArray
 import org.json.JSONObject
-import org.json.JSONTokener
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URI
@@ -19,7 +18,7 @@ class KinogoProvider : MainAPI() {
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
 
     override val mainPage = mainPageOf(
-        "/v1new/" to "Новинки",
+        "/" to "Новинки",
         "/filmy/" to "Фильмы",
         "/serialy/" to "Сериалы"
     )
@@ -27,7 +26,11 @@ class KinogoProvider : MainAPI() {
     private val ua =
         "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
 
-    private fun headers(extra: Map<String, String> = emptyMap()) = mapOf("User-Agent" to ua) + extra
+    private fun headers(extra: Map<String, String> = emptyMap()) = mapOf(
+        "User-Agent" to ua,
+        "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language" to "ru-RU,ru;q=0.9,en;q=0.8"
+    ) + extra
 
     private fun origin(url: String): String = runCatching {
         val u = URI(url)
@@ -65,43 +68,87 @@ class KinogoProvider : MainAPI() {
     // ---------- Startseite & Suche ----------
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val url = if (page <= 1) request.data else request.data.trimEnd('/') + "/page/$page/"
-        val items = fetchList(url)
+        val items = fetchList(request.data, page)
         return newHomePageResponse(request.name, items)
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
         val encoded = URLEncoder.encode(query, "UTF-8")
-        return fetchList("$mainUrl/?do=search&subaction=search&story=$encoded")
+        return fetchList("/?do=search&subaction=search&story=$encoded", 1)
     }
 
     override suspend fun quickSearch(query: String): List<SearchResponse> = search(query)
 
-    private suspend fun fetchList(path: String): List<SearchResponse> {
-        val url = absolutize(path, "$mainUrl/") ?: return emptyList()
-        val doc = runCatching {
-            app.get(url, referer = "$mainUrl/", headers = headers()).document
-        }.getOrNull() ?: return emptyList()
+    private suspend fun fetchList(path: String, page: Int): List<SearchResponse> {
+        for (candidate in candidates(path, page)) {
+            val doc = getDoc(candidate) ?: continue
+            val items = parseCards(doc, candidate)
+            if (items.isNotEmpty()) return items
+        }
+        return emptyList()
+    }
 
+    private fun candidates(path: String, page: Int): List<String> {
+        val out = LinkedHashSet<String>()
+        val clean = path.trimEnd('/')
+        val base = absolutize(path, "$mainUrl/")
+        if (base != null) {
+            out.add(if (page > 1) "$mainUrl$clean/page/$page/" else base)
+            out.add(base)
+        }
+        if (clean.isNotEmpty() && clean != "/") {
+            out.add("$mainUrl$clean/")
+        }
+        out.add("$mainUrl/")
+        return out.toList()
+    }
+
+    private suspend fun getDoc(url: String): Document? = runCatching {
+        app.get(url, referer = "$mainUrl/", headers = headers()).document
+    }.getOrNull()
+
+    private fun parseCards(doc: Document, base: String): List<SearchResponse> {
         val out = mutableListOf<SearchResponse>()
         val seen = HashSet<String>()
 
-        fun take(block: Element) {
-            val link = block.selectFirst("a[href]") ?: return
-            val href = absolutize(link.attr("href"), url) ?: return
-            if (!href.contains(".html")) return
-            if (href.contains("/page/")) return
-            if (!seen.add(href)) return
+        val inBlocks = doc.select(
+            "div.shortstory a[href], div.shortstory2 a[href], div.shortstory3 a[href], " +
+                "div.movie-item a[href], article a[href]"
+        )
+        val pool = if (inBlocks.isNotEmpty()) inBlocks else doc.select("a[href$='.html'], a[href*='.html?']")
 
-            val title = (link.selectFirst("h2")?.text() ?: block.selectFirst("h2")?.text())
-                ?.trim()
-                ?.replace('\u00A0', ' ')
-                ?.takeIf { it.isNotBlank() } ?: return
+        for (a in pool) {
+            val href = absolutize(a.attr("href"), base) ?: continue
+            if (!href.startsWith("http")) continue
+            if (!href.contains(".html")) continue
+            if (href.contains("/page/")) continue
+            if (href.contains("/tags/") || href.contains("/podborki") || href.contains("/user/")) continue
 
-            val poster = block.selectFirst("img")?.let { imgUrl(it, url) }
+            val img = a.selectFirst("img") ?: a.parent()?.selectFirst("img") ?: continue
+            val poster = imgUrl(img, base) ?: continue
+
+            val raw = a.selectFirst("h2")?.text()
+                ?: img.attr("alt")
+                ?: a.attr("title")
+                ?: a.text()
+
+            val title = raw
+                .replace('\u00A0', ' ')
+                .removePrefix("Постер ")
+                .removePrefix("Постер к фильму ")
+                .replace(Regex("^(Смотреть|Скачать)\\s+", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+                .removeSuffix("...")
+                .trim()
+
+            if (title.length < 2) continue
+            if (title.equals("смотреть", true)) continue
+            if (!seen.add(href)) continue
+
             val isSeries = href.contains("/serial", true) ||
-                block.selectFirst("span[class*=serial], div[class*=serial]") != null ||
-                title.contains("сезон", true)
+                title.contains("сезон", true) ||
+                a.parent()?.selectFirst("span[class*=serial]") != null
 
             val item = newMovieSearchResponse(
                 title,
@@ -110,27 +157,6 @@ class KinogoProvider : MainAPI() {
             )
             item.posterUrl = poster
             out.add(item)
-        }
-
-        doc.select("div.shortstory, div.shortstory2, div.shortstory3").forEach { take(it) }
-
-        if (out.isEmpty()) {
-            doc.select("a[href$='.html']").forEach { a ->
-                val img = a.selectFirst("img") ?: return@forEach
-                if (img.attr("src").isBlank() && img.attr("data-src").isBlank()) return@forEach
-                val href = absolutize(a.attr("href"), url) ?: return@forEach
-                if (!seen.add(href)) return@forEach
-                val title = (a.selectFirst("h2")?.text() ?: a.attr("title"))
-                    .trim()
-                    .takeIf { it.isNotBlank() } ?: return@forEach
-                val item = newMovieSearchResponse(
-                    title,
-                    href,
-                    if (title.contains("сезон", true)) TvType.TvSeries else TvType.Movie
-                )
-                item.posterUrl = imgUrl(img, url)
-                out.add(item)
-            }
         }
 
         return out
@@ -161,9 +187,7 @@ class KinogoProvider : MainAPI() {
     // ---------- Detailseite ----------
 
     override suspend fun load(url: String): LoadResponse {
-        val doc = runCatching {
-            app.get(url, referer = "$mainUrl/", headers = headers()).document
-        }.getOrNull()
+        val doc = getDoc(url)
 
         val title = doc?.selectFirst("h1")?.text()?.trim()?.ifBlank { null }
             ?: doc?.selectFirst("meta[property=og:title]")?.attr("content")?.trim()
