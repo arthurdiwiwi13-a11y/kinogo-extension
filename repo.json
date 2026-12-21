@@ -1,0 +1,8 @@
+{
+  "name": "Kinogo Erweiterung",
+  "description": "Kinogo.gs – Filme und Serien, HD-Hoster",
+  "manifestVersion": 1,
+  "pluginLists": [
+    "https://github.com/DEINNAME/kinogo-extension/releases/latest/download/plugins.json"
+  ]
+}
